@@ -96,6 +96,11 @@ jobs:
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           export HOSTCC=gcc
           export NUBIA_TARGET_PRODUCT=NX669J
+          # Linux's scripts/setlocalversion appends "+" or "-dirty" to the
+          # release string when LOCALVERSION is unset and the tree is modified
+          # (ours is: driver symlink + Kconfig/Makefile edits + kernel patches).
+          # An explicitly set, empty LOCALVERSION suppresses that suffix.
+          export LOCALVERSION=
 
           KERNEL_DIR="$GITHUB_WORKSPACE/kernel"
           KSU_DIR="$GITHUB_WORKSPACE/integrations/SukiSU"
@@ -165,6 +170,8 @@ jobs:
         if: success()
         run: |
           set -euo pipefail
+          set -x
+          cat dist/kernel.release
           test -s dist/Image
           test -s dist/kernel.config
           grep -q '^CONFIG_KSU=y$' dist/kernel.config
