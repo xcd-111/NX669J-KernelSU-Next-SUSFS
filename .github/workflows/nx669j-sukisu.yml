@@ -1,0 +1,190 @@
+name: Build NX669J kernel with SukiSU
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/nx669j-sukisu.yml
+      - .gitmodules
+      - config/**
+      - patches/**
+      - scripts/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nx669j-sukisu-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CLANG_VERSION: clang-r383902b1
+      CLANG_ARCHIVE: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/225d2925136a2268ac95a97db4e90d33043b18b9/clang-r383902b1.tar.gz
+      SUKI_BRANCH: builtin-new
+      SUKI_PIN: 5a3ec4145059ed2c4f22c70a16a28a616e104c33
+      KERNEL_PIN: 4c1ad9dc4552e56e43032cc9f218d229298cdf72
+    steps:
+      - name: Check out pinned kernel and packaging submodules
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          submodules: false
+
+      - name: Fetch only the device kernel submodule
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 kernel
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_PIN"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git kmod libncurses-dev \
+            libssl-dev python3 rsync xz-utils
+
+      - name: Cache Android Clang 11.0.2
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain/clang-r383902b1
+          key: nx669j-clang-r383902b1-v1
+
+      - name: Download exact stock compiler
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "toolchain/$CLANG_VERSION"
+          curl -fL --retry 3 --retry-delay 5 "$CLANG_ARCHIVE" -o /tmp/clang.tar.gz
+          tar -xzf /tmp/clang.tar.gz -C "toolchain/$CLANG_VERSION"
+          rm /tmp/clang.tar.gz
+
+      - name: Fetch SukiSU (non-GKI compatible builtin branch)
+        run: |
+          set -euo pipefail
+          mkdir -p integrations
+          # Full clone so the driver's Makefile can count main commits for its
+          # version code, then pin to the builtin-new commit that shipped with
+          # manager v3.0.0 (2026-11-15).
+          git clone https://github.com/SukiSU-Nova/SukiSU-Nova.git integrations/SukiSU
+          git -C integrations/SukiSU checkout --detach "$SUKI_PIN"
+          test -d integrations/SukiSU/kernel
+          git -C integrations/SukiSU rev-parse HEAD
+
+      - name: Verify source and compiler revisions
+        run: |
+          set -euo pipefail
+          "toolchain/$CLANG_VERSION/bin/clang" --version
+          test "$(git -C kernel rev-parse HEAD)" = "$KERNEL_PIN"
+          test "$(git -C integrations/SukiSU rev-parse HEAD)" = "$SUKI_PIN"
+          "toolchain/$CLANG_VERSION/bin/clang" --version | grep -F 'r383902b1'
+          git -C integrations/SukiSU rev-parse HEAD
+
+      - name: Build NX669J kernel with SukiSU
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/toolchain/$CLANG_VERSION/bin:$PATH"
+          export ARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          export HOSTCC=gcc
+          export NUBIA_TARGET_PRODUCT=NX669J
+
+          KERNEL_DIR="$GITHUB_WORKSPACE/kernel"
+          KSU_DIR="$GITHUB_WORKSPACE/integrations/SukiSU"
+
+          # Wire SukiSU's unity-build driver into the vendor kernel.
+          ln -sfn "$KSU_DIR/kernel" "$KERNEL_DIR/drivers/kernelsu"
+          grep -q 'obj-.*CONFIG_KSU.*kernelsu/' "$KERNEL_DIR/drivers/Makefile" || \
+            printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$KERNEL_DIR/drivers/Makefile"
+          grep -q 'source "drivers/kernelsu/Kconfig"' "$KERNEL_DIR/drivers/Kconfig" || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' "$KERNEL_DIR/drivers/Kconfig"
+
+          # The public NX669J source tree carries two small known build fixes.
+          if grep -q '^<<<<<<< HEAD$' "$KERNEL_DIR/drivers/rtc/rtc-pm8xxx.c"; then
+            git -C "$KERNEL_DIR" apply "$GITHUB_WORKSPACE/patches/0001-resolve-rtc-pm8xxx-conflict.patch"
+          fi
+          if git -C "$KERNEL_DIR" apply --check "$GITHUB_WORKSPACE/patches/0002-export-goodix-ts-core-data.patch" >/dev/null 2>&1; then
+            git -C "$KERNEL_DIR" apply "$GITHUB_WORKSPACE/patches/0002-export-goodix-ts-core-data.patch"
+          fi
+
+          cat > "$GITHUB_WORKSPACE/config/nx669j-sukisu.fragment" <<'EOF'
+          # SukiSU Nova, built-in non-GKI mode. No SUSFS, no KPM on 5.4.
+          CONFIG_KSU=y
+          CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y
+          # CONFIG_KSU_TAMPER_SYSCALL_TABLE is not set
+          # CONFIG_KSU_SUSFS is not set
+          # CONFIG_KPM is not set
+          CONFIG_KPROBES=y
+          CONFIG_KRETPROBES=y
+          CONFIG_MODULES=y
+          # NUBIA_ESE is built in and needs SEC_NFC built in too.
+          CONFIG_SEC_NFC=y
+          # Match the stock CN V8.21 kernel release exactly so the vendor
+          # modules pass vermagic checks (5.4.147-qgki-gd9147d4b1b39).
+          # CONFIG_LOCALVERSION_AUTO is not set
+          CONFIG_LOCALVERSION="-qgki-gd9147d4b1b39"
+          # Match the running stock kernel configuration.
+          CONFIG_AW9610X_SAR=y
+          CONFIG_NUBIA_PRODUCT_NX669N=y
+          CONFIG_FAN_REMOVE_RPM_CORRECT=y
+          EOF
+
+          mkdir -p "$GITHUB_WORKSPACE/out" "$GITHUB_WORKSPACE/dist"
+          cp "$GITHUB_WORKSPACE/config/nx669j-stock.config" "$GITHUB_WORKSPACE/out/.config"
+          "$KERNEL_DIR/scripts/kconfig/merge_config.sh" -m -O "$GITHUB_WORKSPACE/out" \
+            "$GITHUB_WORKSPACE/out/.config" "$GITHUB_WORKSPACE/config/nx669j-sukisu.fragment"
+          make -C "$KERNEL_DIR" O="$GITHUB_WORKSPACE/out" olddefconfig
+          make -C "$KERNEL_DIR" O="$GITHUB_WORKSPACE/out" -j"$(nproc)" Image
+
+          cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/dist/Image"
+          cp "$GITHUB_WORKSPACE/out/.config" "$GITHUB_WORKSPACE/dist/kernel.config"
+          make -s -C "$KERNEL_DIR" O="$GITHUB_WORKSPACE/out" kernelrelease > "$GITHUB_WORKSPACE/dist/kernel.release"
+
+          {
+            printf 'workflow_run=%s\n' "$GITHUB_RUN_ID"
+            printf 'workflow_commit=%s\n' "$GITHUB_SHA"
+            printf 'kernel_source=%s\n' "$(git -C "$KERNEL_DIR" rev-parse HEAD)"
+            printf 'sukisu_source=%s\n' "$(git -C "$KSU_DIR" rev-parse HEAD)"
+            printf 'sukisu_branch=%s\n' "$SUKI_BRANCH"
+            printf 'clang='; "$GITHUB_WORKSPACE/toolchain/$CLANG_VERSION/bin/clang" --version | head -1
+            printf 'kernel_release='; cat dist/kernel.release
+            printf 'runner_os=%s\n' "$RUNNER_OS"
+            printf 'runner_arch=%s\n' "$RUNNER_ARCH"
+          } > dist/build-info.txt
+        shell: bash
+
+      - name: Verify build products, version string and SukiSU config
+        if: success()
+        run: |
+          set -euo pipefail
+          test -s dist/Image
+          test -s dist/kernel.config
+          grep -q '^CONFIG_KSU=y$' dist/kernel.config
+          grep -q '^CONFIG_KSU_HACK_ARM64_BRANCH_LINK=y$' dist/kernel.config
+          grep -q '^# CONFIG_KSU_SUSFS is not set$' dist/kernel.config
+          grep -q '^# CONFIG_LOCALVERSION_AUTO is not set$' dist/kernel.config
+          test "$(cat dist/kernel.release)" = '5.4.147-qgki-gd9147d4b1b39'
+          grep -a -q '5.4.147-qgki-gd9147d4b1b39' dist/Image
+          du -h dist/Image dist/kernel.config
+          cat dist/build-info.txt
+
+      - name: Upload kernel and build metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx669j-sukisu-kernel-${{ github.run_number }}
+          path: |
+            dist/Image
+            dist/kernel.config
+            dist/kernel.release
+            dist/build-info.txt
+          if-no-files-found: warn
+          retention-days: 14
