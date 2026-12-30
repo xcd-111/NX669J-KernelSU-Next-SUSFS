@@ -1,0 +1,68 @@
+name: NX669J Linux 6.18 experimental kernel
+
+on:
+  push:
+    paths:
+      - '.github/workflows/nx669j-618.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu bc bison flex libssl-dev libelf-dev \
+            cpio xz-utils rsync kmod python3 perl patch curl ca-certificates gzip tar
+      - name: Fetch Zaviya kernel-sm8350 recipe
+        run: |
+          set -e
+          curl -fL --retry 5 --retry-delay 2 -o zaviya.tar.gz \
+            https://codeload.github.com/hashtagbasit/Zaviya/tar.gz/refs/heads/main
+          mkdir -p work/zaviya
+          tar -xzf zaviya.tar.gz -C work/zaviya --strip-components=1
+          echo "patches: $(ls work/zaviya/external-and-mods/kernel-sm8350/patches/*.patch | wc -l)"
+      - name: Build Linux 6.18 kernel and boot images
+        id: build
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p work/nx669j-firmware
+          echo "experimental debug build: no firmware" > work/nx669j-firmware/SHA256SUMS
+          # The debug initramfs must stay in its USB shell instead of trying to
+          # switch_root into Android's userdata partition.
+          sed -i 's/^ROOT_SPEC=.*/ROOT_SPEC="PARTLABEL=nx669j-no-such-root"/' \
+            work/zaviya/external-and-mods/kernel-sm8350/soc.env
+          sed -i 's/^KERNEL_CMDLINE_EXTRA=.*/KERNEL_CMDLINE_EXTRA="steamos.root=PARTLABEL=nx669j-no-such-root"/' \
+            work/zaviya/external-and-mods/kernel-sm8350/soc.env
+          export STEAMOS_WORK="$PWD/work"
+          export NX669J_FW="$PWD/work/nx669j-firmware"
+          export JOBS="$(nproc)"
+          bash work/zaviya/external-and-mods/kernel-sm8350/build.sh 2>&1 | tee build.log
+          exit "${PIPESTATUS[0]}"
+      - name: Show build log tail
+        if: always()
+        run: tail -n 100 build.log || true
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nx669j-linux-6.18
+          path: |
+            work/kernel-sm8350/output/
+            work/kernel-sm8350/linux-6.18/arch/arm64/boot/Image
+            work/kernel-sm8350/linux-6.18/arch/arm64/boot/dts/qcom/sm8350-nubia-nx669j.dtb
+            work/kernel-sm8350/linux-6.18/.config
+            build.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Mark failure
+        if: steps.build.outcome == 'failure'
+        run: exit 1
